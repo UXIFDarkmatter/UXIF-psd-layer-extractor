@@ -1,2 +1,5 @@
 psd-tools>=1.15
 pillow>=10
+
+# For drag-and-drop in gui.py. Optional — click-to-pick works without it.
+tkinterdnd2>=0.4

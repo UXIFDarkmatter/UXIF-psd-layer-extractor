@@ -88,80 +88,88 @@ def blend_mode_name(mode) -> str:
     return (name or str(mode)).lower()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("psd_path", help="Input .psd file")
-    parser.add_argument("--out", default="./out", help="Output directory (default: ./out)")
-    parser.add_argument("--include-hidden", action="store_true", help="Export nodes that are hidden in the PSD")
-    parser.add_argument("--max-width", type=int, default=2400, help="Downsample so canvas width <= this (default: 2400). Use 0 to keep full PSD resolution.")
-    parser.add_argument("--clean", action="store_true", help="Delete existing PNGs/JPGs/JSON in the output dir before writing")
-    parser.add_argument("--zip", dest="make_zip", action="store_true", help="After extraction, also write <psd-name>.figma.zip containing the manifest + all images (drop into the Figma plugin)")
-    parser.add_argument("--jpeg-quality", type=int, default=88, help="Quality for JPEG encoding (default: 88)")
-    args = parser.parse_args()
+def extract(
+    psd_path,
+    out_dir="./out",
+    max_width=2400,
+    clean=False,
+    make_zip=False,
+    jpeg_quality=88,
+    include_hidden=False,
+    progress=None,
+):
+    """Core extraction. progress is an optional callback:
+        progress(message: str, pct: float | None) -> None
+    pct is a 0.0–1.0 fraction for a progress bar, or None for indeterminate.
+    Returns a dict with manifest_path, zip_path (or None), out_dir, layer_count.
+    """
+    def _log(msg, pct=None):
+        if progress:
+            progress(msg, pct)
+        elif sys.stdout is not None:  # sys.stdout can be None in PyInstaller --windowed builds
+            print(msg)
 
-    psd_path = Path(args.psd_path)
-    out_dir = Path(args.out)
+    psd_path = Path(psd_path)
+    out_dir = Path(out_dir)
 
     if not psd_path.exists():
-        print(f"error: PSD not found at {psd_path}", file=sys.stderr)
-        sys.exit(1)
+        raise FileNotFoundError(f"PSD not found at {psd_path}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.clean:
+    if clean:
         removed = 0
         for pattern in ("*.png", "*.jpg", "*.json"):
             for f in out_dir.glob(pattern):
                 f.unlink()
                 removed += 1
-        print(f"Cleaned {removed} existing file(s) from {out_dir}")
+        _log(f"Cleaned {removed} existing file(s) from {out_dir}", 0.02)
 
-    print(f"Reading {psd_path}...")
+    _log(f"Reading {psd_path.name}...", 0.05)
     psd = PSDImage.open(psd_path)
     src_canvas_w, src_canvas_h = psd.size
-    print(f"Canvas (PSD): {src_canvas_w} x {src_canvas_h}")
 
-    if args.max_width > 0 and src_canvas_w > args.max_width:
-        scale = args.max_width / src_canvas_w
+    if max_width > 0 and src_canvas_w > max_width:
+        scale = max_width / src_canvas_w
     else:
         scale = 1.0
     out_canvas_w = round(src_canvas_w * scale)
     out_canvas_h = round(src_canvas_h * scale)
-    if scale != 1.0:
-        print(f"Canvas (out): {out_canvas_w} x {out_canvas_h}  (scale: {scale:.4f})")
 
     layers_out = []
     used_filenames = set()
 
-    # psd-tools iterates top-level nodes in paint order (bottom of panel first).
-    # That matches back-to-front rendering, so index 0 is the deepest plane.
-    for pos, node in enumerate(psd):
+    top_level_nodes = list(psd)
+    n_total = len(top_level_nodes) or 1
+
+    for pos, node in enumerate(top_level_nodes):
         raw_name = node.name or f"layer_{pos}"
+        base_pct = 0.1 + 0.7 * (pos / n_total)
 
         if raw_name.lower().startswith(SKIP_PREFIXES):
-            print(f"  [skip prefix]  {raw_name!r}")
+            _log(f"  [skip prefix]  {raw_name!r}", base_pct)
             continue
-
-        if not node.visible and not args.include_hidden:
-            print(f"  [skip hidden] {raw_name!r}")
+        if not node.visible and not include_hidden:
+            _log(f"  [skip hidden] {raw_name!r}", base_pct)
             continue
 
         name, hints = parse_node_name(raw_name)
 
         bbox = node.bbox
         if bbox is None:
-            print(f"  [skip empty]  {name!r}")
+            _log(f"  [skip empty]  {name!r}", base_pct)
             continue
         left, top, right, bottom = bbox
         width = right - left
         height = bottom - top
         if width <= 0 or height <= 0:
-            print(f"  [skip 0-size] {name!r}")
+            _log(f"  [skip 0-size] {name!r}", base_pct)
             continue
 
+        _log(f"Extracting {name} ({pos + 1}/{n_total})...", base_pct)
         image = node.composite()
         if image is None:
-            print(f"  [skip null]   {name!r}")
+            _log(f"  [skip null]   {name!r}", base_pct)
             continue
 
         if image.size != (width, height):
@@ -178,19 +186,15 @@ def main():
         else:
             sx, sy, sw, sh = left, top, width, height
 
-        base = sanitize_filename(name)
-        filename = f"{len(layers_out):02d}_{base}.png"
+        sbase = sanitize_filename(name)
+        filename = f"{len(layers_out):02d}_{sbase}.png"
         if filename in used_filenames:
             i = 2
-            while f"{len(layers_out):02d}_{base}_{i}.png" in used_filenames:
+            while f"{len(layers_out):02d}_{sbase}_{i}.png" in used_filenames:
                 i += 1
-            filename = f"{len(layers_out):02d}_{base}_{i}.png"
+            filename = f"{len(layers_out):02d}_{sbase}_{i}.png"
         used_filenames.add(filename)
 
-        # Opaque planes compress an order of magnitude better as JPEG. Auto-detect
-        # only when there are zero transparent pixels. Use the @opaque hint to
-        # force JPEG for planes with painterly edge bleed — transparent pixels
-        # get flattened over white.
         if image.mode == "RGBA":
             truly_opaque = image.split()[-1].getextrema()[0] >= 250
         else:
@@ -205,7 +209,7 @@ def main():
             elif image.mode != "RGB":
                 image = image.convert("RGB")
             filename = filename.rsplit(".", 1)[0] + ".jpg"
-            image.save(out_dir / filename, "JPEG", quality=args.jpeg_quality, optimize=True)
+            image.save(out_dir / filename, "JPEG", quality=jpeg_quality, optimize=True)
         else:
             image.save(out_dir / filename, "PNG", optimize=True)
 
@@ -220,11 +224,8 @@ def main():
             "is_group": bool(node.is_group()),
             "hints": hints,
         })
-        kind = "group" if node.is_group() else "layer"
-        size_kb = (out_dir / filename).stat().st_size / 1024
-        print(f"  [{kind:5}] {filename}  [{sw}x{sh} @ {sx},{sy}]  {size_kb:.0f}KB")
 
-    print("Compositing flat PSD...")
+    _log("Compositing flat PSD...", 0.85)
     composite = psd.composite()
     composite_filename = None
     if composite is not None:
@@ -233,11 +234,10 @@ def main():
         if scale != 1.0:
             composite = composite.resize((out_canvas_w, out_canvas_h), Image.LANCZOS)
         composite_path = out_dir / "composite.jpg"
-        composite.save(composite_path, "JPEG", quality=args.jpeg_quality, optimize=True)
-        size_kb = composite_path.stat().st_size / 1024
-        print(f"  composite.jpg  [{composite.size[0]}x{composite.size[1]}]  {size_kb:.0f}KB")
+        composite.save(composite_path, "JPEG", quality=jpeg_quality, optimize=True)
         composite_filename = "composite.jpg"
 
+    _log("Writing manifest...", 0.93)
     manifest = {
         "canvas": {"width": out_canvas_w, "height": out_canvas_h},
         "source": psd_path.name,
@@ -246,10 +246,12 @@ def main():
         "composite": composite_filename,
         "layers": layers_out,
     }
-    (out_dir / "layers.json").write_text(json.dumps(manifest, indent=2))
-    print(f"\nWrote {out_dir / 'layers.json'} ({len(layers_out)} plane(s)).")
+    manifest_path = out_dir / "layers.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2))
 
-    if args.make_zip:
+    zip_path = None
+    if make_zip:
+        _log("Writing zip...", 0.97)
         zip_path = out_dir.parent / f"{psd_path.stem}.figma.zip"
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(out_dir / "layers.json", "layers.json")
@@ -257,8 +259,47 @@ def main():
                 z.write(out_dir / layer["file"], layer["file"])
             if composite_filename:
                 z.write(out_dir / composite_filename, composite_filename)
-        size_kb = zip_path.stat().st_size / 1024
-        print(f"Wrote {zip_path} ({size_kb:.0f}KB) — drop into the Figma plugin.")
+
+    _log(f"Done — {len(layers_out)} layer(s)", 1.0)
+
+    return {
+        "manifest_path": manifest_path,
+        "zip_path": zip_path,
+        "out_dir": out_dir,
+        "layer_count": len(layers_out),
+        "canvas": (out_canvas_w, out_canvas_h),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("psd_path", help="Input .psd file")
+    parser.add_argument("--out", default="./out", help="Output directory (default: ./out)")
+    parser.add_argument("--include-hidden", action="store_true", help="Export nodes that are hidden in the PSD")
+    parser.add_argument("--max-width", type=int, default=2400, help="Downsample so canvas width <= this (default: 2400). Use 0 to keep full PSD resolution.")
+    parser.add_argument("--clean", action="store_true", help="Delete existing PNGs/JPGs/JSON in the output dir before writing")
+    parser.add_argument("--zip", dest="make_zip", action="store_true", help="After extraction, also write <psd-name>.figma.zip containing the manifest + all images (drop into the Figma plugin)")
+    parser.add_argument("--jpeg-quality", type=int, default=88, help="Quality for JPEG encoding (default: 88)")
+    args = parser.parse_args()
+
+    try:
+        result = extract(
+            psd_path=args.psd_path,
+            out_dir=args.out,
+            max_width=args.max_width,
+            clean=args.clean,
+            make_zip=args.make_zip,
+            jpeg_quality=args.jpeg_quality,
+            include_hidden=args.include_hidden,
+        )
+    except FileNotFoundError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"\nWrote {result['manifest_path']} ({result['layer_count']} plane(s)).")
+    if result["zip_path"]:
+        size_kb = result["zip_path"].stat().st_size / 1024
+        print(f"Wrote {result['zip_path']} ({size_kb:.0f}KB) — drop into the Figma plugin.")
 
 
 if __name__ == "__main__":

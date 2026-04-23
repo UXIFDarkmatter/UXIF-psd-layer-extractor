@@ -16,3 +16,8 @@ Thumbs.db
 # Figma plugin build output (if you add a TS build step later)
 figma-plugin/node_modules/
 figma-plugin/dist/
+
+# PyInstaller outputs — artists get these from GitHub Releases, not from git.
+build/
+dist/
+*.spec~

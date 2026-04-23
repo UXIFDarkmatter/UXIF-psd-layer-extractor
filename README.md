@@ -21,17 +21,25 @@ Given a `.psd`, for each top-level layer or group:
 Also emits `composite.jpg` — a flat render of the entire PSD, handy as a
 fallback image or for previewing before the manifest loads.
 
-## Install
+## Two ways to use it
+
+### I'm an artist / I just want to extract layers
+
+Download the latest **`PSD Layer Extractor.exe`** from the [Releases page](https://github.com/UXIFDarkmatter/UXIF-psd-layer-extractor/releases) (Mac `.app` available if built), run it, drop a `.psd` onto the window. Output lands in `<psd-name>_layers/` next to your PSD and the folder opens automatically. A `.figma.zip` is produced in the same spot for use with the [Figma plugin](figma-plugin/README.md).
+
+No Python or Photoshop install required.
+
+### I'm a dev / I want the CLI or to contribute
 
 Python 3.10+.
 
 ```bash
 pip install -r requirements.txt
+python gui.py                          # same GUI, from source
+python extract_psd.py input.psd --out ./out   # CLI
 ```
 
-No Photoshop install required — `psd-tools` parses the PSD file format directly.
-
-## Usage
+## CLI usage
 
 ```bash
 python extract_psd.py input.psd --out ./out
@@ -100,7 +108,26 @@ Coordinates are in canvas pixels. Layers extending beyond the canvas
 
 See `figma-plugin/README.md`. One-click import of the extractor output into
 Figma as a Frame with one positioned, named, image-filled Rectangle per layer.
-Use `extract_psd.py --zip` to produce the file the plugin accepts.
+Use `extract_psd.py --zip` (or the GUI, which always produces a zip) to create
+the file the plugin accepts.
+
+## Building the desktop app from source
+
+`build.spec` is a PyInstaller spec for producing a single-file
+windowed executable from `gui.py`. Artists get prebuilt binaries from
+GitHub Releases; devs can build locally:
+
+```bash
+pip install -r requirements.txt pyinstaller
+pyinstaller build.spec --clean --noconfirm
+# output: dist/PSD Layer Extractor.exe  (Windows)
+#         dist/PSD Layer Extractor.app  (Mac)
+```
+
+The spec explicitly excludes heavy unrelated packages (torch, transformers,
+opencv, etc.) in case your dev env has them installed — produces a ~33 MB
+bundle instead of 260 MB+. Icons and code signing are not configured; Mac
+binaries will be unsigned and Gatekeeper will warn on first launch.
 
 ## Known caveats (of `psd-tools`, not this script)
 
