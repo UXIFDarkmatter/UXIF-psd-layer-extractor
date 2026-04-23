@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+
+# Don't commit working PSDs or extractor outputs by default.
+*.psd
+out/
+*.figma.zip
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Figma plugin build output (if you add a TS build step later)
+figma-plugin/node_modules/
+figma-plugin/dist/

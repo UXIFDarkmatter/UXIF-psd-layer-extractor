@@ -1,0 +1,2 @@
+psd-tools>=1.15
+pillow>=10
